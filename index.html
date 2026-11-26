@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Partitura sem tablatura</title>
+<meta name="description" content="Tira a tablatura de um PDF de partitura + tab e deixa só a partitura. Tudo roda no seu navegador.">
+<style>
+  :root {
+    --bg: #f7f5f0; --fg: #1d1b18; --muted: #6b665d; --card: #ffffff;
+    --line: #dcd6ca; --accent: #8a3b12; --accent-fg: #ffffff; --warn: #9a6500;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #171512; --fg: #ece7de; --muted: #a39d92; --card: #221f1b;
+      --line: #3a352e; --accent: #e08a4f; --accent-fg: #171512; --warn: #e0b24f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 1.7rem; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  #zona {
+    display: block; border: 2px dashed var(--line); border-radius: 12px;
+    background: var(--card); padding: 36px 16px; text-align: center; cursor: pointer;
+    transition: border-color .15s;
+  }
+  #zona.sobre, #zona:hover { border-color: var(--accent); }
+  #zona strong { display: block; font-size: 1.1rem; }
+  #zona span { color: var(--muted); font-size: .9rem; }
+  #arquivo { display: none; }
+  #status { margin: 20px 0 8px; min-height: 1.5em; }
+  #avisos { color: var(--warn); font-size: .9rem; margin: 0 0 12px; padding-left: 20px; }
+  #acoes { display: none; gap: 12px; flex-wrap: wrap; margin: 8px 0 20px; }
+  button {
+    font: inherit; border: 0; border-radius: 8px; padding: 10px 18px; cursor: pointer;
+    background: var(--accent); color: var(--accent-fg); font-weight: 600;
+  }
+  button.sec { background: transparent; color: var(--fg); border: 1px solid var(--line); font-weight: 500; }
+  progress { width: 100%; height: 8px; display: none; }
+  #previa { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+  #previa img {
+    width: 100%; display: block; background: #fff; border: 1px solid var(--line);
+    border-radius: 4px; cursor: zoom-in;
+  }
+  #previa img.grande { grid-column: 1 / -1; cursor: zoom-out; }
+  details { margin-top: 32px; color: var(--muted); font-size: .92rem; }
+  summary { cursor: pointer; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Partitura sem tablatura</h1>
+  <p class="sub">Escolha um PDF com partitura e tablatura. A página tira as tabs e monta um PDF novo só com a partitura. O arquivo não sai do seu computador.</p>
+
+  <label id="zona" for="arquivo">
+    <strong>Clique ou arraste o PDF aqui</strong>
+    <span>partitura + tablatura (violão de 6 ou 7 cordas, baixo, cavaquinho)</span>
+  </label>
+  <input id="arquivo" type="file" accept="application/pdf">
+
+  <p id="status"></p>
+  <progress id="barra" max="1" value="0"></progress>
+  <ul id="avisos"></ul>
+  <div id="acoes">
+    <button id="baixar">Baixar PDF só com a partitura</button>
+    <button id="outro" class="sec">Converter outro</button>
+  </div>
+  <div id="previa"></div>
+
+  <details>
+    <summary>Como funciona</summary>
+    <p>Cada página é desenhada em 300 dpi. A página procura as pautas de 5 linhas e, logo abaixo de cada uma, a tablatura (linhas mais espaçadas). Guarda só a faixa da partitura, com cifras, números de compasso e textos, e remonta tudo em folhas A4. O resultado é imagem em boa resolução, ótima para ler e imprimir.</p>
+    <p>Funciona melhor com PDFs exportados de programas como Guitar Pro, TuxGuitar e MuseScore. Se algum trecho sair errado, a lista de avisos acima da prévia diz em qual página.</p>
+  </details>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc =
+  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+const DPI = 300;
+const $ = id => document.getElementById(id);
+let resultado = null; // { paginas: [canvas], nome }
+
+// ---------- análise de uma página (tons de cinza) ----------
+
+function cinza(ctx, W, H) {
+  const d = ctx.getImageData(0, 0, W, H).data;
+  const g = new Uint8Array(W * H);
+  for (let i = 0, j = 0; j < g.length; i += 4, j++)
+    g[j] = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000;
+  return g;
+}
+
+function maiorCorrida(g, W, r, x0 = 0) {
+  let m = 0, c = 0, ini = -1, iniM = -1;
+  for (let x = x0, o = r * W + x0; x < W; x++, o++) {
+    if (g[o] < 180) { if (c === 0) ini = x; c++; if (c > m) { m = c; iniM = ini; } }
+    else c = 0;
+  }
+  return [m, iniM];
+}
+
+// linhas horizontais de pauta entre r0 e r1, agrupadas em pautas
+function pautas(g, W, H, r0, r1, curto, K) {
+  const cand = [];
+  for (let r = r0; r < r1; r++) {
+    let n = 0;
+    for (let x = 0, o = r * W; x < W; x++, o++) if (g[o] < 180) n++;
+    const f = n / W;
+    if (curto ? (f > 0.08 && maiorCorrida(g, W, r)[0] >= 120 * K) : f > 0.5) cand.push(r);
+  }
+  const blocos = [];
+  for (const r of cand) {
+    const b = blocos[blocos.length - 1];
+    if (b && r - b[b.length - 1] <= 1) b.push(r); else blocos.push([r]);
+  }
+  const esp = Math.max(4, Math.ceil(4 * K));
+  const centros = blocos.filter(b => b.length <= esp)
+    .map(b => Math.round(b.reduce((s, v) => s + v, 0) / b.length));
+  const grupos = [];
+  for (const y of centros) {
+    const gr = grupos[grupos.length - 1];
+    if (gr && y - gr[gr.length - 1] < 40 * K) gr.push(y); else grupos.push([y]);
+  }
+  return grupos.filter(gr => gr.length >= 4);
+}
+
+const espaco = gr => (gr[gr.length - 1] - gr[0]) / (gr.length - 1);
+
+function recortarPagina(canvas, nPag, avisos) {
+  const W = canvas.width, H = canvas.height, K = W / 2480;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const g = cinza(ctx, W, H);
+  const topo = Math.round(H * 0.02); // linha de cabeçalho/licença no alto da página
+
+  let grupos = pautas(g, W, H, 0, H, false, K);
+  const apos = grupos.length ? grupos[grupos.length - 1].slice(-1)[0] + Math.round(40 * K) : 0;
+  grupos = grupos.concat(pautas(g, W, H, apos, H, true, K)); // sistema curto no fim
+
+  const tiras = [];
+  let ini = topo, achou = 0, ultimaTab = -1, esqAnt = -1;
+  for (let i = 0; i + 1 < grupos.length; i++) {
+    const pauta = grupos[i], tab = grupos[i + 1];
+    const sp = espaco(pauta), tsp = espaco(tab);
+    const ehTab = pauta.length === 5 && tab.length >= 4 && tab.length <= 8 &&
+      tsp > 1.15 * sp && tab[0] - pauta[4] < 12 * sp;
+    if (!ehTab) continue;
+    const fim = Math.round(tab[0] - tsp * 0.5);
+    const esq = maiorCorrida(g, W, pauta[2])[1]; // onde começa a pauta
+    tiras.push(cortar(canvas, g, W, ini, fim, pauta, sp, esq, ini !== topo ? esqAnt : -1, tsp, K));
+    esqAnt = esq;
+    ini = Math.round(tab[tab.length - 1] + tsp * 0.6);
+    achou++; ultimaTab = i + 1; i++;
+  }
+  // pauta sem tablatura depois da última tab (ou página sem tab nenhuma)
+  const sobra = grupos.slice(ultimaTab + 1).filter(gr => gr.length === 5);
+  if (sobra.length) {
+    const ult = sobra[sobra.length - 1];
+    const fim = Math.min(H, Math.round(ult[4] + 6 * espaco(ult)));
+    tiras.push(cortar(canvas, g, W, ini, fim, null, 0, 0, -1, 0, K));
+  }
+  if (!achou) avisos.push(`Página ${nPag}: não achei tablatura; ela entrou sem mudança.`);
+  return { tiras: tiras.filter(Boolean), sistemas: achou, cabecalho: [0, topo] };
+}
+
+// recorta [ini, fim), limpa sobras da chave do sistema à esquerda e apara o branco
+function cortar(canvas, g, W, ini, fim, pauta, sp, esq, esqAnt, tsp, K) {
+  if (fim <= ini) return null;
+  const branco = (r, x1) => { for (let x = 0; x < x1; x++) g[r * W + x] = 255; };
+  const brancos = [];
+  if (pauta) {
+    // curva da chave do sistema anterior, que fica no alto desta faixa
+    if (esqAnt >= 0) for (let r = ini; r < Math.min(fim, ini + 2 * tsp); r++) brancos.push([r, esqAnt + Math.round(60 * K)]);
+    // logo abaixo da pauta só a haste da chave (antes da clave); mais abaixo, a faixa toda da esquerda
+    for (let r = Math.round(pauta[4] + 3 * K); r < fim; r++)
+      brancos.push([r, esq + Math.round((r < pauta[4] + 1.3 * sp ? 20 : 60) * K)]);
+  }
+  for (const [r, x1] of brancos) branco(r, x1);
+  // aparar: linhas com tinta escura (ignora marca d'água clara)
+  let a = -1, b = -1;
+  for (let r = ini; r < fim; r++) {
+    for (let x = 0, o = r * W; x < W; x++, o++)
+      if (g[o] < 170) { if (a < 0) a = r; b = r; break; }
+  }
+  if (a < 0) return null;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = b - a + 1;
+  const cx = c.getContext('2d');
+  cx.drawImage(canvas, 0, a, W, c.height, 0, 0, W, c.height);
+  // aplica a limpeza na cópia
+  cx.fillStyle = '#fff';
+  for (const [r, x1] of brancos) if (r >= a && r <= b) cx.fillRect(0, r - a, x1, 1);
+  return c;
+}
+
+// ---------- montagem ----------
+
+function montar(tiras, cabecalho, W, H) {
+  const K = W / 2480, GAP = Math.round(45 * K), BASE = H - Math.round(120 * K);
+  const paginas = [];
+  let atual = null, y = 0;
+  const nova = () => {
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const cx = c.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, W, H);
+    if (cabecalho) cx.drawImage(cabecalho, 0, 0);
+    return c;
+  };
+  for (const t of tiras) {
+    if (!atual || y + t.height > BASE) {
+      atual = nova(); paginas.push(atual);
+      y = (cabecalho ? cabecalho.height : 0) + Math.round(40 * K);
+    }
+    atual.getContext('2d').drawImage(t, 0, y);
+    y += t.height + GAP;
+  }
+  paginas.forEach((p, i) => {
+    const cx = p.getContext('2d');
+    cx.fillStyle = '#000'; cx.font = `${Math.round(36 * K)}px sans-serif`; cx.textAlign = 'right';
+    cx.fillText(`${i + 1}/${paginas.length}`, W - Math.round(110 * K), H - Math.round(60 * K));
+  });
+  return paginas;
+}
+
+async function processar(file) {
+  limpar();
+  const avisos = [];
+  const barra = $('barra'); barra.style.display = 'block';
+  $('status').textContent = 'Abrindo o PDF…';
+  let pdf;
+  try {
+    pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+  } catch (e) {
+    $('status').textContent = 'Não consegui abrir esse PDF (' + e.message + ').';
+    barra.style.display = 'none'; return;
+  }
+  const todas = []; let cab = null, W = 0, H = 0, sistemas = 0;
+  for (let n = 1; n <= pdf.numPages; n++) {
+    $('status').textContent = `Lendo página ${n} de ${pdf.numPages}…`;
+    barra.value = (n - 1) / pdf.numPages;
+    const pg = await pdf.getPage(n);
+    const vp = pg.getViewport({ scale: DPI / 72 });
+    const c = document.createElement('canvas');
+    c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+    const cx = c.getContext('2d', { willReadFrequently: true });
+    cx.fillStyle = '#fff'; cx.fillRect(0, 0, c.width, c.height);
+    await pg.render({ canvasContext: cx, viewport: vp }).promise;
+    if (n === 1) {
+      W = c.width; H = c.height;
+      cab = document.createElement('canvas'); cab.width = W; cab.height = Math.round(H * 0.02);
+      cab.getContext('2d').drawImage(c, 0, 0);
+    }
+    const r = recortarPagina(c, n, avisos);
+    sistemas += r.sistemas;
+    for (const t of r.tiras) {
+      if (t.width === W) { todas.push(t); continue; }
+      const s = document.createElement('canvas'); // página de outro tamanho: ajusta à largura
+      s.width = W; s.height = Math.round(t.height * W / t.width);
+      s.getContext('2d').drawImage(t, 0, 0, s.width, s.height); todas.push(s);
+    }
+    pg.cleanup();
+  }
+  barra.value = 1;
+  if (!todas.length) {
+    $('status').textContent = 'Não encontrei nenhuma pauta nesse PDF.'; barra.style.display = 'none'; return;
+  }
+  const paginas = montar(todas, cab, W, H);
+  resultado = { paginas, nome: file.name.replace(/\.pdf$/i, '') + '-so-partitura.pdf' };
+  barra.style.display = 'none';
+  $('status').textContent =
+    `Pronto: ${sistemas} sistemas sem tablatura, ${pdf.numPages} → ${paginas.length} páginas. Confira a prévia e baixe.`;
+  $('avisos').innerHTML = avisos.map(a => `<li>${a}</li>`).join('');
+  $('acoes').style.display = 'flex';
+  for (const p of paginas) {
+    const img = document.createElement('img');
+    img.src = p.toDataURL('image/jpeg', 0.7); img.alt = 'prévia da página';
+    img.onclick = () => img.classList.toggle('grande');
+    $('previa').appendChild(img);
+  }
+}
+
+function baixar() {
+  if (!resultado) return;
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ unit: 'mm', format: 'a4', compress: true });
+  resultado.paginas.forEach((p, i) => {
+    if (i) doc.addPage('a4');
+    doc.addImage(p.toDataURL('image/jpeg', 0.9), 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
+  });
+  doc.save(resultado.nome);
+}
+
+function limpar() {
+  resultado = null;
+  $('previa').innerHTML = ''; $('avisos').innerHTML = '';
+  $('acoes').style.display = 'none'; $('status').textContent = '';
+}
+
+$('arquivo').addEventListener('change', e => { if (e.target.files[0]) processar(e.target.files[0]); });
+const zona = $('zona');
+zona.addEventListener('dragover', e => { e.preventDefault(); zona.classList.add('sobre'); });
+zona.addEventListener('dragleave', () => zona.classList.remove('sobre'));
+zona.addEventListener('drop', e => {
+  e.preventDefault(); zona.classList.remove('sobre');
+  const f = e.dataTransfer.files[0];
+  if (f) processar(f);
+});
+$('baixar').addEventListener('click', baixar);
+$('outro').addEventListener('click', () => { limpar(); $('arquivo').value = ''; $('arquivo').click(); });
+</script>
+</body>
+</html>
